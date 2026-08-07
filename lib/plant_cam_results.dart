@@ -1,11 +1,22 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
 import 'captured_image.dart';
+import 'plant_id_service.dart';
+import 'plant_result.dart';
+
+export 'plant_result.dart';
 
 class PlantCam extends StatefulWidget {
-  const PlantCam({super.key, this.capturedImagePath});
+  const PlantCam({
+    super.key,
+    this.capturedImagePath,
+    this.imageBytes,
+  });
 
   final String? capturedImagePath;
+  final Uint8List? imageBytes;
 
   @override
   State<PlantCam> createState() => _PlantCamState();
@@ -18,25 +29,66 @@ class _PlantCamState extends State<PlantCam> {
   static const _mutedGrey = Color(0xFF757575);
   static const _iconGrey = Color(0xFFBDBDBD);
 
-  int _selectedIndex = 0;
+  final PlantIdService _plantId = PlantIdService();
 
-  final List<PlantResult> _results = const [
-    PlantResult(
-      commonName: 'Strawberry',
-      scientificName: 'Fragaria ananassa',
-      confidence: 65.94,
-    ),
-    PlantResult(
-      commonName: 'Strawberry',
-      scientificName: 'Fragaria ananassa',
-      confidence: 27.42,
-    ),
-    PlantResult(
-      commonName: 'Strawberry',
-      scientificName: 'Fragaria ananassa',
-      confidence: 6.64,
-    ),
-  ];
+  int _selectedIndex = 0;
+  List<PlantResult> _results = const [];
+  bool _isLoading = true;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _identifyPlant();
+  }
+
+  @override
+  void dispose() {
+    _plantId.dispose();
+    super.dispose();
+  }
+
+  Future<void> _identifyPlant() async {
+    final bytes = widget.imageBytes;
+    if (bytes == null || bytes.isEmpty) {
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'No photo available to identify.';
+        _results = const [];
+      });
+      return;
+    }
+
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final results = await _plantId.identify(bytes);
+      if (!mounted) return;
+      setState(() {
+        _results = results;
+        _selectedIndex = 0;
+        _isLoading = false;
+      });
+    } on PlantIdException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = error.message;
+        _results = const [];
+        _isLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage =
+            'Could not reach Plant.id. Check your network and try again.';
+        _results = const [];
+        _isLoading = false;
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -50,26 +102,69 @@ class _PlantCamState extends State<PlantCam> {
               const SizedBox(height: 20),
               _buildFeaturedImage(),
               const SizedBox(height: 8),
-              ...List.generate(_results.length, (index) {
-                return Column(
-                  children: [
-                    _buildResultRow(index),
-                    if (index < _results.length - 1)
-                      const Divider(
-                        height: 1,
-                        thickness: 1,
-                        color: _dividerGrey,
-                        indent: 16,
-                        endIndent: 16,
-                      ),
-                  ],
-                );
-              }),
+              _buildResultsSection(),
               const SizedBox(height: 24),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildResultsSection() {
+    if (_isLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 48),
+        child: Column(
+          children: [
+            CircularProgressIndicator(color: _acceptGreen),
+            SizedBox(height: 16),
+            Text(
+              'Identifying plant…',
+              style: TextStyle(color: _mutedGrey, fontSize: 14),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_errorMessage != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+        child: Column(
+          children: [
+            Text(
+              _errorMessage!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: _mutedGrey, fontSize: 14),
+            ),
+            const SizedBox(height: 16),
+            TextButton(
+              onPressed: _identifyPlant,
+              style: TextButton.styleFrom(foregroundColor: _acceptGreen),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      children: List.generate(_results.length, (index) {
+        return Column(
+          children: [
+            _buildResultRow(index),
+            if (index < _results.length - 1)
+              const Divider(
+                height: 1,
+                thickness: 1,
+                color: _dividerGrey,
+                indent: 16,
+                endIndent: 16,
+              ),
+          ],
+        );
+      }),
     );
   }
 
@@ -107,17 +202,26 @@ class _PlantCamState extends State<PlantCam> {
   }
 
   Widget _buildFeaturedImage() {
+    final bytes = widget.imageBytes;
     final path = widget.capturedImagePath;
+
+    Widget image;
+    if (bytes != null && bytes.isNotEmpty) {
+      image = Image.memory(bytes, fit: BoxFit.cover);
+    } else if (path != null) {
+      image = buildCapturedImage(path);
+    } else {
+      image = Image.asset(
+        'assets/images/captured_leaf.png',
+        fit: BoxFit.cover,
+      );
+    }
+
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: AspectRatio(
         aspectRatio: 1,
-        child: path != null
-            ? buildCapturedImage(path)
-            : Image.asset(
-                'assets/images/captured_leaf.png',
-                fit: BoxFit.cover,
-              ),
+        child: image,
       ),
     );
   }
@@ -174,18 +278,6 @@ class _PlantCamState extends State<PlantCam> {
       ),
     );
   }
-}
-
-class PlantResult {
-  const PlantResult({
-    required this.commonName,
-    required this.scientificName,
-    required this.confidence,
-  });
-
-  final String commonName;
-  final String scientificName;
-  final double confidence;
 }
 
 class _SelectionIndicator extends StatelessWidget {

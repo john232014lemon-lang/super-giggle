@@ -36,6 +36,8 @@ dependencies:
   cupertino_icons: ^1.0.8
   camera: ^0.11.1
   permission_handler: ^11.4.0
+  http: ^1.2.2
+  flutter_dotenv: ^5.2.1
 
 dev_dependencies:
   flutter_test:
@@ -61,6 +63,7 @@ flutter:
 
   assets:
     - assets/images/
+    - .env
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

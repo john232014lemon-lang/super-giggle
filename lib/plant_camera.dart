@@ -44,13 +44,29 @@ class _PlantCameraState extends State<PlantCamera> {
   @override
   void initState() {
     super.initState();
-    _initCamera();
+    // Web camera init is more reliable after the first frame is painted.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _initCamera();
+      }
+    });
   }
 
   Future<void> _initCamera() async {
+    await _controller?.dispose();
+    _controller = null;
+
+    if (mounted) {
+      setState(() {
+        _isInitializing = true;
+        _errorMessage = null;
+      });
+    }
+
     try {
       final hasPermission = await _ensureCameraPermission();
       if (!hasPermission) {
+        if (!mounted) return;
         setState(() {
           _isInitializing = false;
           _errorMessage =
@@ -61,6 +77,7 @@ class _PlantCameraState extends State<PlantCamera> {
 
       final cameras = await availableCameras();
       if (cameras.isEmpty) {
+        if (!mounted) return;
         setState(() {
           _isInitializing = false;
           _errorMessage = 'No camera found on this device.';
@@ -68,23 +85,7 @@ class _PlantCameraState extends State<PlantCamera> {
         return;
       }
 
-      final selectedCamera = kIsWeb
-          ? cameras.first
-          : cameras.firstWhere(
-              (camera) => camera.lensDirection == CameraLensDirection.back,
-              orElse: () => cameras.first,
-            );
-
-      final controller = CameraController(
-        selectedCamera,
-        kIsWeb ? ResolutionPreset.medium : ResolutionPreset.high,
-        enableAudio: false,
-        imageFormatGroup:
-            kIsWeb ? ImageFormatGroup.bgra8888 : ImageFormatGroup.jpeg,
-      );
-
-      await controller.initialize();
-
+      final controller = await _openFirstWorkingCamera(cameras);
       if (!mounted) {
         await controller.dispose();
         return;
@@ -96,11 +97,76 @@ class _PlantCameraState extends State<PlantCamera> {
         _errorMessage = null;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isInitializing = false;
         _errorMessage = _cameraErrorMessage(e);
       });
     }
+  }
+
+  /// Tries cameras in a web-friendly order until one initializes.
+  Future<CameraController> _openFirstWorkingCamera(
+    List<CameraDescription> cameras,
+  ) async {
+    final ordered = _preferredCameraOrder(cameras);
+    Object? lastError;
+
+    for (final camera in ordered) {
+      // ImageFormatGroup is not supported by camera_web; omit it on web.
+      final controller = kIsWeb
+          ? CameraController(
+              camera,
+              ResolutionPreset.medium,
+              enableAudio: false,
+            )
+          : CameraController(
+              camera,
+              ResolutionPreset.high,
+              enableAudio: false,
+              imageFormatGroup: ImageFormatGroup.jpeg,
+            );
+
+      try {
+        await controller.initialize();
+        return controller;
+      } catch (error) {
+        lastError = error;
+        await controller.dispose();
+      }
+    }
+
+    Error.throwWithStackTrace(
+      lastError ??
+          CameraException(
+            'cameraNotAvailable',
+            'No camera could be opened.',
+          ),
+      StackTrace.current,
+    );
+  }
+
+  List<CameraDescription> _preferredCameraOrder(
+    List<CameraDescription> cameras,
+  ) {
+    if (!kIsWeb) {
+      final back = cameras.where(
+        (camera) => camera.lensDirection == CameraLensDirection.back,
+      );
+      final others = cameras.where(
+        (camera) => camera.lensDirection != CameraLensDirection.back,
+      );
+      return [...back, ...others];
+    }
+
+    // Laptops / Chrome usually expose the webcam as the front camera.
+    final front = cameras.where(
+      (camera) => camera.lensDirection == CameraLensDirection.front,
+    );
+    final others = cameras.where(
+      (camera) => camera.lensDirection != CameraLensDirection.front,
+    );
+    return [...front, ...others];
   }
 
   Future<bool> _ensureCameraPermission() async {
@@ -124,9 +190,23 @@ class _PlantCameraState extends State<PlantCamera> {
   }
 
   String _cameraErrorMessage(Object error) {
+    if (error is CameraException) {
+      final code = error.code.toLowerCase();
+      if (code.contains('permission') || code.contains('accessdenied')) {
+        return 'Camera permission was blocked.\n'
+            'Allow camera access for this site in Chrome, then tap Try again.';
+      }
+      if (code.contains('notreadable') || code.contains('inuse')) {
+        return 'The camera is busy or unavailable.\n'
+            'Close other apps/tabs using the camera (including Edge), '
+            'then tap Try again.';
+      }
+    }
+
     if (kIsWeb) {
       return 'Could not open the camera.\n'
-          'Allow camera access in your browser, then tap Try again.';
+          'Allow camera access in Chrome, close other apps using it, '
+          'then tap Try again.';
     }
 
     return 'Unable to start the camera.\n'
@@ -149,11 +229,15 @@ class _PlantCameraState extends State<PlantCamera> {
 
     try {
       final photo = await controller.takePicture();
+      final imageBytes = await photo.readAsBytes();
       if (!mounted) return;
 
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (_) => PlantCam(capturedImagePath: photo.path),
+          builder: (_) => PlantCam(
+            capturedImagePath: photo.path,
+            imageBytes: imageBytes,
+          ),
         ),
       );
     } catch (_) {
@@ -193,15 +277,7 @@ class _PlantCameraState extends State<PlantCamera> {
           : _errorMessage != null
               ? _ErrorView(
                   message: _errorMessage!,
-                  onRetry: () async {
-                    await _controller?.dispose();
-                    _controller = null;
-                    setState(() {
-                      _isInitializing = true;
-                      _errorMessage = null;
-                    });
-                    await _initCamera();
-                  },
+                  onRetry: _initCamera,
                 )
               : _buildCameraView(),
     );
