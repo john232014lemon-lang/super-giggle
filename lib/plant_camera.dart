@@ -27,6 +27,7 @@ class _PlantCameraState extends State<PlantCamera> {
   bool _awaitingUserStart = kIsWeb;
   String? _errorMessage;
   bool _isCapturing = false;
+  bool _cameraOpInProgress = false;
   int? _activeScanIndex;
 
   static const _scanTargets = [
@@ -63,8 +64,9 @@ class _PlantCameraState extends State<PlantCamera> {
   }
 
   Future<void> _initCamera() async {
-    await _controller?.dispose();
-    _controller = null;
+    // Prevent stacked taps on Try again / Open camera from fighting over the device.
+    if (_cameraOpInProgress) return;
+    _cameraOpInProgress = true;
 
     if (mounted) {
       setState(() {
@@ -75,6 +77,9 @@ class _PlantCameraState extends State<PlantCamera> {
     }
 
     try {
+      await _safeDisposeController(_controller);
+      _controller = null;
+
       final hasPermission = await _ensureCameraPermission();
       if (!hasPermission) {
         if (!mounted) return;
@@ -99,9 +104,15 @@ class _PlantCameraState extends State<PlantCamera> {
         return;
       }
 
+      // On web, availableCameras() / the Allow dialog may still be holding the
+      // device for a moment. Opening again too soon causes NotReadableError.
+      if (kIsWeb) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+      }
+
       final controller = await _openFirstWorkingCamera(cameras);
       if (!mounted) {
-        await controller.dispose();
+        await _safeDisposeController(controller);
         return;
       }
 
@@ -116,40 +127,91 @@ class _PlantCameraState extends State<PlantCamera> {
         _isInitializing = false;
         _errorMessage = _cameraErrorMessage(e);
       });
+    } finally {
+      _cameraOpInProgress = false;
     }
   }
 
-  /// Tries cameras (and resolutions on web) until one initializes.
+  Future<void> _safeDisposeController(CameraController? controller) async {
+    if (controller == null) return;
+    try {
+      await controller.dispose().timeout(const Duration(seconds: 2));
+    } catch (_) {
+      // Web dispose can hang after a failed getUserMedia; don't block retries.
+    }
+  }
+
+  /// Opens a camera. On web: one device + retries with delay (avoids busy lock).
   Future<CameraController> _openFirstWorkingCamera(
     List<CameraDescription> cameras,
   ) async {
+    if (kIsWeb) {
+      return _openWebCamera(_preferredCameraOrder(cameras).first);
+    }
+
     final ordered = _preferredCameraOrder(cameras);
-    final presets = kIsWeb
-        ? const [ResolutionPreset.medium, ResolutionPreset.low]
-        : const [ResolutionPreset.high, ResolutionPreset.medium];
     Object? lastError;
 
     for (final camera in ordered) {
-      for (final preset in presets) {
-        final controller = kIsWeb
-            ? CameraController(
-                camera,
-                preset,
-                enableAudio: false,
-              )
-            : CameraController(
-                camera,
-                preset,
-                enableAudio: false,
-                imageFormatGroup: ImageFormatGroup.jpeg,
-              );
+      for (final preset in const [
+        ResolutionPreset.high,
+        ResolutionPreset.medium,
+      ]) {
+        final controller = CameraController(
+          camera,
+          preset,
+          enableAudio: false,
+          imageFormatGroup: ImageFormatGroup.jpeg,
+        );
 
         try {
           await controller.initialize();
           return controller;
         } catch (error) {
           lastError = error;
-          await controller.dispose();
+          await _safeDisposeController(controller);
+        }
+      }
+    }
+
+    Error.throwWithStackTrace(
+      lastError ??
+          CameraException(
+            'cameraNotAvailable',
+            'No camera could be opened.',
+          ),
+      StackTrace.current,
+    );
+  }
+
+  /// Web-only: never thrash multiple devices — that leaves the webcam locked.
+  Future<CameraController> _openWebCamera(CameraDescription camera) async {
+    Object? lastError;
+
+    for (var attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) {
+        await Future<void>.delayed(Duration(milliseconds: 700 * attempt));
+      }
+
+      final controller = CameraController(
+        camera,
+        ResolutionPreset.medium,
+        enableAudio: false,
+      );
+
+      try {
+        await controller.initialize();
+        return controller;
+      } catch (error) {
+        lastError = error;
+        await _safeDisposeController(controller);
+
+        if (error is CameraException) {
+          final code = error.code.toLowerCase();
+          // Don't keep hammering if the user blocked permission.
+          if (code.contains('permission') || code.contains('accessdenied')) {
+            Error.throwWithStackTrace(error, StackTrace.current);
+          }
         }
       }
     }
@@ -227,8 +289,9 @@ class _PlantCameraState extends State<PlantCamera> {
                 'Enable camera access in Settings, then try again.';
       }
       if (code.contains('notreadable') || code.contains('inuse')) {
-        return 'The camera is busy or unavailable.\n'
-            'Close other apps/tabs using the camera, then try again.\n'
+        return 'The camera was still busy after the permission prompt '
+            '(common on Windows webcams).\n'
+            'Wait 2 seconds, then tap Try again.\n'
             'Or upload a photo instead.';
       }
       if (code.contains('notfound') || code.contains('notavailable')) {
@@ -721,6 +784,15 @@ class _LoadingView extends StatelessWidget {
               color: Color(0xFF669966),
               fontSize: 16,
               fontWeight: FontWeight.w500,
+            ),
+          ),
+          SizedBox(height: 8),
+          Text(
+            'If you just clicked Allow, this can take a moment.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: Color(0xFF4A7A4A),
+              fontSize: 13,
             ),
           ),
         ],
