@@ -4,6 +4,7 @@ import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'plant_cam_results.dart';
@@ -22,6 +23,8 @@ class _PlantCameraState extends State<PlantCamera> {
 
   CameraController? _controller;
   bool _isInitializing = true;
+  /// On web, camera must start from a button tap (browser user-gesture rule).
+  bool _awaitingUserStart = kIsWeb;
   String? _errorMessage;
   bool _isCapturing = false;
   int? _activeScanIndex;
@@ -44,9 +47,16 @@ class _PlantCameraState extends State<PlantCamera> {
   @override
   void initState() {
     super.initState();
-    // Web camera init is more reliable after the first frame is painted.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
+      if (!mounted) return;
+      if (kIsWeb) {
+        // Do not call getUserMedia until the user taps — otherwise many
+        // browsers block the permission prompt for first-time visitors.
+        setState(() {
+          _isInitializing = false;
+          _awaitingUserStart = true;
+        });
+      } else {
         _initCamera();
       }
     });
@@ -59,6 +69,7 @@ class _PlantCameraState extends State<PlantCamera> {
     if (mounted) {
       setState(() {
         _isInitializing = true;
+        _awaitingUserStart = false;
         _errorMessage = null;
       });
     }
@@ -70,7 +81,8 @@ class _PlantCameraState extends State<PlantCamera> {
         setState(() {
           _isInitializing = false;
           _errorMessage =
-              'Camera permission is required to identify plants.';
+              'Camera permission is required to identify plants.\n'
+              'Enable camera access in your device settings, then try again.';
         });
         return;
       }
@@ -80,7 +92,9 @@ class _PlantCameraState extends State<PlantCamera> {
         if (!mounted) return;
         setState(() {
           _isInitializing = false;
-          _errorMessage = 'No camera found on this device.';
+          _errorMessage =
+              'No camera found on this device.\n'
+              'You can still identify a plant by uploading a photo.';
         });
         return;
       }
@@ -105,34 +119,38 @@ class _PlantCameraState extends State<PlantCamera> {
     }
   }
 
-  /// Tries cameras in a web-friendly order until one initializes.
+  /// Tries cameras (and resolutions on web) until one initializes.
   Future<CameraController> _openFirstWorkingCamera(
     List<CameraDescription> cameras,
   ) async {
     final ordered = _preferredCameraOrder(cameras);
+    final presets = kIsWeb
+        ? const [ResolutionPreset.medium, ResolutionPreset.low]
+        : const [ResolutionPreset.high, ResolutionPreset.medium];
     Object? lastError;
 
     for (final camera in ordered) {
-      // ImageFormatGroup is not supported by camera_web; omit it on web.
-      final controller = kIsWeb
-          ? CameraController(
-              camera,
-              ResolutionPreset.medium,
-              enableAudio: false,
-            )
-          : CameraController(
-              camera,
-              ResolutionPreset.high,
-              enableAudio: false,
-              imageFormatGroup: ImageFormatGroup.jpeg,
-            );
+      for (final preset in presets) {
+        final controller = kIsWeb
+            ? CameraController(
+                camera,
+                preset,
+                enableAudio: false,
+              )
+            : CameraController(
+                camera,
+                preset,
+                enableAudio: false,
+                imageFormatGroup: ImageFormatGroup.jpeg,
+              );
 
-      try {
-        await controller.initialize();
-        return controller;
-      } catch (error) {
-        lastError = error;
-        await controller.dispose();
+        try {
+          await controller.initialize();
+          return controller;
+        } catch (error) {
+          lastError = error;
+          await controller.dispose();
+        }
       }
     }
 
@@ -159,7 +177,7 @@ class _PlantCameraState extends State<PlantCamera> {
       return [...back, ...others];
     }
 
-    // Laptops / Chrome usually expose the webcam as the front camera.
+    // Laptops / browsers usually expose the webcam as the front camera.
     final front = cameras.where(
       (camera) => camera.lensDirection == CameraLensDirection.front,
     );
@@ -176,13 +194,20 @@ class _PlantCameraState extends State<PlantCamera> {
     }
 
     try {
-      final status = await Permission.camera.status;
+      var status = await Permission.camera.status;
       if (status.isGranted || status.isLimited) {
         return true;
       }
 
-      final result = await Permission.camera.request();
-      return result.isGranted || result.isLimited;
+      status = await Permission.camera.request();
+      if (status.isGranted || status.isLimited) {
+        return true;
+      }
+
+      if (status.isPermanentlyDenied) {
+        await openAppSettings();
+      }
+      return false;
     } catch (_) {
       // If permission_handler is unavailable, try initializing the camera anyway.
       return true;
@@ -193,24 +218,65 @@ class _PlantCameraState extends State<PlantCamera> {
     if (error is CameraException) {
       final code = error.code.toLowerCase();
       if (code.contains('permission') || code.contains('accessdenied')) {
-        return 'Camera permission was blocked.\n'
-            'Allow camera access for this site in Chrome, then tap Try again.';
+        return kIsWeb
+            ? 'Camera permission was blocked.\n'
+                'Click the lock/camera icon in the address bar, allow camera, '
+                'then tap Open camera.\n'
+                'Or upload a photo instead.'
+            : 'Camera permission was blocked.\n'
+                'Enable camera access in Settings, then try again.';
       }
       if (code.contains('notreadable') || code.contains('inuse')) {
         return 'The camera is busy or unavailable.\n'
-            'Close other apps/tabs using the camera (including Edge), '
-            'then tap Try again.';
+            'Close other apps/tabs using the camera, then try again.\n'
+            'Or upload a photo instead.';
+      }
+      if (code.contains('notfound') || code.contains('notavailable')) {
+        return 'No usable camera was found.\n'
+            'Upload a photo to identify a plant instead.';
       }
     }
 
     if (kIsWeb) {
       return 'Could not open the camera.\n'
-          'Allow camera access in Chrome, close other apps using it, '
-          'then tap Try again.';
+          'Allow camera access, use localhost/HTTPS, and close other apps '
+          'using the camera — or upload a photo instead.';
     }
 
     return 'Unable to start the camera.\n'
-        'Check that camera access is allowed, then tap Try again.';
+        'Check that camera access is allowed, or upload a photo instead.';
+  }
+
+  Future<void> _pickPhoto() async {
+    try {
+      final file = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        imageQuality: 85,
+        maxWidth: 2048,
+        maxHeight: 2048,
+      );
+      if (file == null || !mounted) return;
+
+      final imageBytes = await file.readAsBytes();
+      if (!mounted) return;
+
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => PlantCam(
+            capturedImagePath: file.path,
+            imageBytes: imageBytes,
+          ),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not open that photo. Please try another.'),
+          backgroundColor: _darkGreen,
+        ),
+      );
+    }
   }
 
   @override
@@ -274,12 +340,18 @@ class _PlantCameraState extends State<PlantCamera> {
       backgroundColor: Colors.white,
       body: _isInitializing
           ? const _LoadingView()
-          : _errorMessage != null
-              ? _ErrorView(
-                  message: _errorMessage!,
-                  onRetry: _initCamera,
+          : _awaitingUserStart
+              ? _CameraStartView(
+                  onOpenCamera: _initCamera,
+                  onUploadPhoto: _pickPhoto,
                 )
-              : _buildCameraView(),
+              : _errorMessage != null
+                  ? _ErrorView(
+                      message: _errorMessage!,
+                      onRetry: _initCamera,
+                      onUploadPhoto: _pickPhoto,
+                    )
+                  : _buildCameraView(),
     );
   }
 
@@ -378,33 +450,53 @@ class _PlantCameraState extends State<PlantCamera> {
   Widget _buildControls() {
     return Padding(
       padding: const EdgeInsets.only(bottom: 32),
-      child: Semantics(
-        button: true,
-        label: 'Take photo to identify plant',
-        child: GestureDetector(
-          onTap: _capturePhoto,
-          child: Container(
-            width: 76,
-            height: 76,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.white,
-              border: Border.all(color: _primaryGreen, width: 4),
-              boxShadow: [
-                BoxShadow(
-                  color: _darkGreen.withValues(alpha: 0.35),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: const Icon(
-              Icons.camera_alt,
-              color: _primaryGreen,
-              size: 32,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Semantics(
+            button: true,
+            label: 'Upload photo to identify plant',
+            child: IconButton.filledTonal(
+              onPressed: _pickPhoto,
+              style: IconButton.styleFrom(
+                backgroundColor: Colors.white.withValues(alpha: 0.92),
+                foregroundColor: _primaryGreen,
+                fixedSize: const Size(52, 52),
+              ),
+              icon: const Icon(Icons.photo_library_outlined),
             ),
           ),
-        ),
+          const SizedBox(width: 28),
+          Semantics(
+            button: true,
+            label: 'Take photo to identify plant',
+            child: GestureDetector(
+              onTap: _capturePhoto,
+              child: Container(
+                width: 76,
+                height: 76,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.white,
+                  border: Border.all(color: _primaryGreen, width: 4),
+                  boxShadow: [
+                    BoxShadow(
+                      color: _darkGreen.withValues(alpha: 0.35),
+                      blurRadius: 12,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: const Icon(
+                  Icons.camera_alt,
+                  color: _primaryGreen,
+                  size: 32,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 80),
+        ],
       ),
     );
   }
@@ -637,14 +729,72 @@ class _LoadingView extends StatelessWidget {
   }
 }
 
+class _CameraStartView extends StatelessWidget {
+  const _CameraStartView({
+    required this.onOpenCamera,
+    required this.onUploadPhoto,
+  });
+
+  final VoidCallback onOpenCamera;
+  final VoidCallback onUploadPhoto;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.photo_camera_outlined,
+              size: 56,
+              color: Color(0xFF669966),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'Plant Cam needs camera access to identify plants.\n'
+              'Tap below to allow your browser to use the camera.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Color(0xFF4A7A4A),
+                fontSize: 16,
+              ),
+            ),
+            const SizedBox(height: 24),
+            FilledButton(
+              onPressed: onOpenCamera,
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF669966),
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Open camera'),
+            ),
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: onUploadPhoto,
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF4A7A4A),
+              ),
+              child: const Text('Upload a photo instead'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _ErrorView extends StatelessWidget {
   const _ErrorView({
     required this.message,
     required this.onRetry,
+    required this.onUploadPhoto,
   });
 
   final String message;
   final VoidCallback onRetry;
+  final VoidCallback onUploadPhoto;
 
   @override
   Widget build(BuildContext context) {
@@ -676,6 +826,14 @@ class _ErrorView extends StatelessWidget {
                 foregroundColor: Colors.white,
               ),
               child: const Text('Try again'),
+            ),
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: onUploadPhoto,
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF4A7A4A),
+              ),
+              child: const Text('Upload a photo instead'),
             ),
           ],
         ),
