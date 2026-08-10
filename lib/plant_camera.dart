@@ -29,6 +29,9 @@ class _PlantCameraState extends State<PlantCamera> {
   bool _isCapturing = false;
   bool _cameraOpInProgress = false;
   int? _activeScanIndex;
+  /// Web: reuse after first enumerate so "Try again" does not re-open every
+  /// device (that re-locks Windows webcams right after the Allow dialog).
+  List<CameraDescription>? _webCameras;
 
   static const _scanTargets = [
     _ScanTargetData(
@@ -92,7 +95,7 @@ class _PlantCameraState extends State<PlantCamera> {
         return;
       }
 
-      final cameras = await availableCameras();
+      final cameras = await _resolveCameras();
       if (cameras.isEmpty) {
         if (!mounted) return;
         setState(() {
@@ -102,12 +105,6 @@ class _PlantCameraState extends State<PlantCamera> {
               'You can still identify a plant by uploading a photo.';
         });
         return;
-      }
-
-      // On web, availableCameras() / the Allow dialog may still be holding the
-      // device for a moment. Opening again too soon causes NotReadableError.
-      if (kIsWeb) {
-        await Future<void>.delayed(const Duration(milliseconds: 800));
       }
 
       final controller = await _openFirstWorkingCamera(cameras);
@@ -139,6 +136,27 @@ class _PlantCameraState extends State<PlantCamera> {
     } catch (_) {
       // Web dispose can hang after a failed getUserMedia; don't block retries.
     }
+  }
+
+  /// Lists cameras once on web; retries reuse the cached list.
+  Future<List<CameraDescription>> _resolveCameras({
+    bool forceRefresh = false,
+  }) async {
+    if (kIsWeb && _webCameras != null && !forceRefresh) {
+      // Give the driver time to release after a failed open / Try again.
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      return _webCameras!;
+    }
+
+    final cameras = await availableCameras();
+    if (kIsWeb) {
+      _webCameras = cameras;
+      // availableCameras() opens (and stops) a stream for permission, then
+      // again per device for facingMode. Windows often keeps the webcam locked
+      // briefly — opening the real preview too soon → NotReadableError.
+      await Future<void>.delayed(const Duration(milliseconds: 2000));
+    }
+    return cameras;
   }
 
   /// Opens a camera. On web: one device + retries with delay (avoids busy lock).
@@ -187,15 +205,18 @@ class _PlantCameraState extends State<PlantCamera> {
   /// Web-only: never thrash multiple devices — that leaves the webcam locked.
   Future<CameraController> _openWebCamera(CameraDescription camera) async {
     Object? lastError;
+    // low → medium: cheaper first acquire after the permission-stream release.
+    const presets = [ResolutionPreset.low, ResolutionPreset.medium];
 
-    for (var attempt = 0; attempt < 4; attempt++) {
+    for (var attempt = 0; attempt < 6; attempt++) {
       if (attempt > 0) {
-        await Future<void>.delayed(Duration(milliseconds: 700 * attempt));
+        // Back off harder for Windows exclusive webcam locks.
+        await Future<void>.delayed(Duration(milliseconds: 900 * attempt));
       }
 
       final controller = CameraController(
         camera,
-        ResolutionPreset.medium,
+        presets[attempt < presets.length ? attempt : presets.length - 1],
         enableAudio: false,
       );
 
@@ -289,9 +310,11 @@ class _PlantCameraState extends State<PlantCamera> {
                 'Enable camera access in Settings, then try again.';
       }
       if (code.contains('notreadable') || code.contains('inuse')) {
-        return 'The camera was still busy after the permission prompt '
-            '(common on Windows webcams).\n'
-            'Wait 2 seconds, then tap Try again.\n'
+        return 'The browser showed a camera preview in the permission dialog, '
+            'then released it — on some Windows PCs the webcam stays locked '
+            'for a few seconds.\n'
+            'Close Zoom/Teams/other camera apps if open, wait a moment, '
+            'then tap Try again.\n'
             'Or upload a photo instead.';
       }
       if (code.contains('notfound') || code.contains('notavailable')) {
